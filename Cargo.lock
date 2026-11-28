@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "l4d2-addons-manager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
