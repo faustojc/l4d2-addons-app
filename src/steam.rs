@@ -71,6 +71,11 @@ pub struct Details {
 }
 
 impl Details {
+    /// Steam returned something usable (not an empty "unavailable" stub).
+    pub fn has_info(&self) -> bool {
+        self.ok || !self.title.is_empty()
+    }
+
     /// Steam's image CDN can resize on the fly; use small thumbnails for lists.
     pub fn thumb(&self, px: u32) -> Option<String> {
         (!self.preview_url.is_empty()).then(|| {

@@ -45,6 +45,8 @@ pub enum Act {
     DriftRestore(Vec<String>),
     /// Accept addonlist.txt's state for drifted add-ons.
     DriftKeep(Vec<String>),
+    /// Ask Steam again for an item whose details didn't load.
+    RetryDetails(u64),
 }
 
 thread_local! {
@@ -417,6 +419,7 @@ fn apply(app: &mut App, acts: Vec<Act>) {
             Act::SetEnabled(keys, on) => app.set_enabled(&keys, on),
             Act::DriftRestore(keys) => app.drift_restore(&keys),
             Act::DriftKeep(keys) => app.drift_keep(&keys),
+            Act::RetryDetails(id) => app.retry_details(id),
             Act::Focus(f) => {
                 if let Focus::Workshop(id) = f {
                     app.request_details([id], DETAILS_TTL);
@@ -2973,10 +2976,12 @@ fn workshop_tab(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             });
             th::rule(ui, ui.cursor().top() + 2.0);
             ui.add_space(8.0);
+            let mut grid = egui::ScrollArea::vertical().id_salt("ws_grid").auto_shrink([false; 2]);
+            if std::mem::take(&mut app.ws.scroll_top) {
+                grid = grid.vertical_scroll_offset(0.0);
+            }
             let app_ref: &App = app;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
+            grid.show(ui, |ui| {
                     if app_ref.ws.results.is_empty() && !app_ref.ws.loading {
                         ui.vertical_centered(|ui| {
                             ui.add_space(60.0);
@@ -3111,9 +3116,26 @@ fn ws_card(app: &App, ui: &mut egui::Ui, id: u64, n: usize, card_w: f32, acts: &
                 let mut job = LayoutJob::simple(title, th::bold(13.0), TEXT_STRONG, body.width());
                 job.wrap.max_rows = 2;
                 ui.add(egui::Label::new(job).selectable(false));
+                if !d.is_some_and(|d| d.has_info()) {
+                    ui.horizontal(|ui| {
+                        if app.details_gave_up(id) {
+                            ui.label(RichText::new("Couldn't load details").size(11.5).color(ORANGE));
+                            if ui
+                                .add(th::Button::new("Retry", Kind::Dark))
+                                .on_hover_text("Ask Steam again")
+                                .clicked()
+                            {
+                                acts.push(Act::RetryDetails(id));
+                            }
+                        } else {
+                            ui.spinner();
+                            ui.label(RichText::new("Loading…").size(11.5).color(DIM));
+                        }
+                    });
+                }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.horizontal(|ui| {
-                        if let Some(d) = d {
+                        if let Some(d) = d.filter(|d| d.has_info()) {
                             ui.label(
                                 RichText::new(format!("👥 {}", count(d.subscriptions)))
                                     .size(11.5)
@@ -3328,6 +3350,66 @@ fn conflict_files(ui: &mut egui::Ui, c: &library::Conflict, stock: &HashSet<Box<
 
 // ---------------------------------------------------------------- downloads tab
 
+/// Installed Workshop add-ons with a newer version, each with its own Update button.
+fn updates_section(app: &App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    let mut list: Vec<&Addon> = app
+        .lib
+        .addons
+        .iter()
+        .filter(|a| app.update_state(a) == Upd::Available)
+        .collect();
+    // most recently updated on the Workshop first
+    let updated = |a: &Addon| a.id.and_then(|id| app.cache.details.get(&id)).map_or(0, |d| d.time_updated);
+    list.sort_by_key(|a| std::cmp::Reverse(updated(a)));
+    fold(ui, "updates", &format!("Updates available  {}", list.len()), ACCENT, true, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for a in list {
+            let Some(id) = a.id else { continue };
+            let d = app.cache.details.get(&id);
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x1f, 0x2d, 0x3d))
+                .corner_radius(2)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        image_box(ui, thumb(app, Some(a), d, 128), egui::vec2(72.0, 40.0));
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(app.display_title(a)).font(th::bold(13.5)).color(TEXT_STRONG));
+                            let mut line = format!("Workshop {}", date(d.map_or(0, |d| d.time_updated)));
+                            if let Some(d) = d {
+                                line.push_str(&format!("   ·   {}", size(d.file_size)));
+                            }
+                            if !a.enabled {
+                                line.push_str("   ·   disabled");
+                            }
+                            ui.label(RichText::new(line).size(11.5).color(DIM));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let busy = app.downloads.iter().any(|x| {
+                                x.id == id && matches!(x.state, DlState::Waiting | DlState::Queued | DlState::Running)
+                            });
+                            if busy {
+                                ui.spinner();
+                            } else if ui.add(th::Button::new("Update", Kind::Blue)).clicked() {
+                                acts.push(Act::Update(id));
+                            }
+                            if ui
+                                .add(th::Button::new("Show", Kind::Dark))
+                                .on_hover_text("Open it in the Library")
+                                .clicked()
+                            {
+                                acts.push(Act::Tab(Tab::Library));
+                                acts.push(Act::Focus(Focus::Local(a.key.clone())));
+                            }
+                        });
+                    });
+                });
+        }
+    });
+}
+
 fn downloads_tab(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     egui::CentralPanel::default()
         .frame(central_frame())
@@ -3395,23 +3477,29 @@ fn downloads_tab(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             ui.add_space(6.0);
             th::rule(ui, ui.cursor().top());
             ui.add_space(8.0);
-            if app.downloads.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.label(RichText::new("⬇").size(44.0).color(th::SURFACE_HI));
-                    ui.label(caps("Nothing downloading", 16.0, MUTED));
-                    ui.label(
-                        RichText::new(
-                            "Install items from the Workshop tab, or paste a link there.",
-                        )
-                        .color(DIM),
-                    );
-                });
-            }
             let app_ref: &App = app;
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| {
+                    if updates > 0 {
+                        updates_section(app_ref, ui, acts);
+                        ui.add_space(10.0);
+                        ui.label(caps("Queue", 12.5, TEXT));
+                        ui.add_space(4.0);
+                    }
+                    if app_ref.downloads.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(if updates > 0 { 20.0 } else { 60.0 });
+                            ui.label(RichText::new("⬇").size(44.0).color(th::SURFACE_HI));
+                            ui.label(caps("Nothing downloading", 16.0, MUTED));
+                            ui.label(
+                                RichText::new(
+                                    "Install items from the Workshop tab, or paste a link there.",
+                                )
+                                .color(DIM),
+                            );
+                        });
+                    }
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for d in app_ref.downloads.iter().rev() {
                         let live = matches!(d.state, DlState::Running);

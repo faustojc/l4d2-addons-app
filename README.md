@@ -59,7 +59,7 @@ It's a native Rust + egui app: one small executable, starts instantly, scans hun
 Every pair of add-ons replacing the same path with **different** contents. Identical copies and merged `*_addon.nut` / `addoninfo` files are ignored. Map add-ons only clash with another copy of the same map: different campaigns sharing assets never load together, and a skin or script overriding a map's file is the intended override. Pairs are ranked by how many stock game files they replace.
 
 ### Updates
-Compares each item's Workshop `time_updated` with what the app installed (or the file date for add-ons it didn't install). **Update all** replaces files in place. Add-ons whose size differs from the Workshop file are flagged as *patched*, so a locally edited VPK isn't mistaken for an outdated one.
+Compares each item's Workshop `time_updated` with what the app installed (or the file date for add-ons it didn't install). The Downloads tab lists every add-on with an update (Workshop date, size, its own **Update** button), and **Update all** replaces the files in place. Add-ons whose size differs from the Workshop file are flagged as *patched*, so a locally edited VPK isn't mistaken for an outdated one.
 
 ## Install
 

@@ -125,6 +125,8 @@ pub struct WorkshopView {
     pub loading: bool,
     pub error: Option<String>,
     pub url_input: String,
+    /// New results arrived: scroll the grid back to the top on the next frame.
+    pub scroll_top: bool,
 }
 
 pub struct App {
@@ -140,6 +142,8 @@ pub struct App {
     pub ctx: egui::Context,
     agent: ureq::Agent,
     pending_details: HashSet<u64>,
+    /// Workshop items whose details failed or came back empty: (next attempt, attempts so far).
+    details_retry: HashMap<u64, (Instant, u32)>,
     page_queue: Arc<Mutex<VecDeque<u64>>>,
     pub page_queue_len: usize,
     pub page_paused: u64,
@@ -196,6 +200,7 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             agent: steam::agent(),
             pending_details: HashSet::new(),
+            details_retry: HashMap::new(),
             page_queue: Arc::default(),
             page_queue_len: 0,
             page_paused: 0,
@@ -226,6 +231,7 @@ impl App {
                 loading: false,
                 error: None,
                 url_input: String::new(),
+                scroll_top: false,
             },
             downloads: Vec::new(),
             pending_enable: HashSet::new(),
@@ -388,7 +394,8 @@ impl App {
                 self.cache
                     .details
                     .get(id)
-                    .is_none_or(|d| now.saturating_sub(d.fetched) > ttl)
+                    // an empty "unavailable" answer is often transient: don't trust it for long
+                    .is_none_or(|d| now.saturating_sub(d.fetched) > if d.has_info() { ttl } else { ttl.min(600) })
             })
             .collect::<HashSet<_>>()
             .into_iter()
@@ -541,6 +548,12 @@ impl App {
                     }
                     for d in list {
                         self.pending_details.remove(&d.id);
+                        if d.has_info() {
+                            self.details_retry.remove(&d.id);
+                        } else if self.ws.results.contains(&d.id) {
+                            // Workshop search just listed it, so it exists: Steam hiccuped
+                            self.schedule_details_retry(&[d.id]);
+                        }
                         self.parsed.borrow_mut().remove(&d.id);
                         self.cache.details.insert(d.id, d);
                     }
@@ -549,6 +562,7 @@ impl App {
                     for id in &ids {
                         self.pending_details.remove(id);
                     }
+                    let quiet = self.schedule_details_retry(&ids);
                     for d in self
                         .downloads
                         .iter_mut()
@@ -556,7 +570,9 @@ impl App {
                     {
                         d.state = DlState::Failed(format!("couldn't get item details: {e}"));
                     }
-                    self.toast_err(format!("Workshop details: {e}"));
+                    if !quiet {
+                        self.toast_err(format!("Workshop details: {e}"));
+                    }
                 }
                 Msg::Page(id, p) => self.on_page(id, p),
                 Msg::PageQueue(n, paused) => {
@@ -598,6 +614,7 @@ impl App {
                             Ok(ids) => {
                                 self.request_details(ids.iter().copied(), DETAILS_TTL);
                                 self.ws.results = ids;
+                                self.ws.scroll_top = true;
                             }
                             Err(e) => self.ws.error = Some(e),
                         }
@@ -676,6 +693,7 @@ impl App {
                 }
             }
         }
+        self.pump_details_retry();
         self.pump_downloads();
         self.toasts
             .retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 8 } else { 4 }));
@@ -1175,6 +1193,57 @@ impl App {
             }
             self.request_page(id, true);
         }
+    }
+
+    // ------------------------------------------------------------ details retry
+
+    const DETAILS_RETRIES: u32 = 4;
+
+    /// Schedules another details request for `ids` (3 s, 6 s, 12 s, 24 s). Returns true while
+    /// every id still has attempts left, so callers can stay quiet about the failure.
+    fn schedule_details_retry(&mut self, ids: &[u64]) -> bool {
+        let mut all_left = true;
+        for &id in ids {
+            let e = self.details_retry.entry(id).or_insert((Instant::now(), 0));
+            e.1 += 1;
+            e.0 = Instant::now() + Duration::from_secs(3 << (e.1 - 1).min(4));
+            all_left &= e.1 <= Self::DETAILS_RETRIES;
+        }
+        all_left
+    }
+
+    fn pump_details_retry(&mut self) {
+        let now = Instant::now();
+        let due: Vec<u64> = self
+            .details_retry
+            .iter()
+            .filter(|(id, (at, n))| *n <= Self::DETAILS_RETRIES && *at <= now && !self.pending_details.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        if !due.is_empty() {
+            self.request_details(due, 0);
+        }
+        if let Some(next) = self
+            .details_retry
+            .values()
+            .filter(|(at, n)| *n <= Self::DETAILS_RETRIES && *at > now)
+            .map(|(at, _)| *at)
+            .min()
+        {
+            self.ctx.request_repaint_after(next - now);
+        }
+    }
+
+    /// True once automatic retries for `id` are used up without usable details.
+    pub fn details_gave_up(&self, id: u64) -> bool {
+        self.details_retry.get(&id).is_some_and(|(_, n)| *n > Self::DETAILS_RETRIES)
+            && !self.pending_details.contains(&id)
+    }
+
+    /// Manual retry from a card.
+    pub fn retry_details(&mut self, id: u64) {
+        self.details_retry.remove(&id);
+        self.request_details([id], 0);
     }
 
     pub fn update_all(&mut self) {
