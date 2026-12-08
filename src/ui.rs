@@ -49,6 +49,10 @@ pub enum Act {
     RetryDetails(u64),
     OpenCollection(u64),
     CloseCollection,
+    /// New text in the collection page's search box.
+    CollectionQuery(String),
+    /// A Ctrl+F focus request was handled.
+    SearchFocused,
     /// Show an item in the collection page's side drawer (None closes it).
     Drawer(Option<u64>),
     /// Install dialog: tick / untick a required item.
@@ -494,6 +498,12 @@ fn apply(app: &mut App, acts: Vec<Act>) {
             Act::InstallAskCancel => app.install_ask = None,
             Act::OpenCollection(id) => app.open_collection(id),
             Act::CloseCollection => app.collection = None,
+            Act::SearchFocused => app.focus_search = false,
+            Act::CollectionQuery(q) => {
+                if let Some(c) = &mut app.collection {
+                    c.query = q;
+                }
+            }
             Act::Drawer(d) => {
                 if let Some(c) = &mut app.collection {
                     c.drawer = d;
@@ -3907,6 +3917,7 @@ fn collection_page(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
     };
     let installed = items.iter().filter(|i| app.lib.by_id(**i).next().is_some()).count();
     let missing: Vec<u64> = items.iter().copied().filter(|i| app.lib.by_id(*i).next().is_none()).collect();
+    let shown = collection_filter(app, items, &cv.query);
     let main = egui::CentralPanel::default().frame(central_frame()).show(ui, |ui| {
         paint_backdrop(ui);
         ui.horizontal(|ui| {
@@ -3919,7 +3930,28 @@ fn collection_page(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
             }
             ui.add_space(6.0);
             badge(ui, "COLLECTION", PURPLE, "");
-            ui.add(egui::Label::new(caps(&app.title_of(cid), 15.0, TEXT_STRONG)).truncate());
+            // search box on the right, title takes what's left
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut q = cv.query.clone();
+                let r = th::search_box(
+                    ui,
+                    &mut q,
+                    "Search this collection…   Ctrl+F",
+                    (ui.available_width() * 0.45).clamp(160.0, 380.0),
+                    "coll_search",
+                );
+                if app.focus_search {
+                    r.request_focus();
+                    acts.push(Act::SearchFocused);
+                }
+                if q != cv.query {
+                    acts.push(Act::CollectionQuery(q));
+                }
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(caps(&app.title_of(cid), 15.0, TEXT_STRONG)).truncate());
+                });
+            });
         });
         ui.add_space(6.0);
         // says plainly that this grid is a collection's content, not search results
@@ -3939,6 +3971,20 @@ fn collection_page(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                         }
                         Some(Err(e)) => {
                             ui.label(RichText::new(format!("Couldn't load this collection: {e}")).color(RED));
+                        }
+                        Some(Ok(v)) if !cv.query.trim().is_empty() => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} of {} add-ons in this collection match \"{}\".",
+                                    shown.len(),
+                                    v.len(),
+                                    cv.query.trim()
+                                ))
+                                .color(TEXT),
+                            );
+                            if ui.add(th::Button::new("Clear", Kind::Dark)).clicked() {
+                                acts.push(Act::CollectionQuery(String::new()));
+                            }
                         }
                         Some(Ok(v)) => {
                             ui.label(
@@ -3963,7 +4009,15 @@ fn collection_page(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         egui::ScrollArea::vertical()
             .id_salt(("coll_grid", cid))
             .auto_shrink([false; 2])
-            .show(ui, |ui| cards_grid(app, ui, items, CardMode::InCollection, acts));
+            .show(ui, |ui| {
+                if shown.is_empty() && !items.is_empty() {
+                    ui.add_space(30.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("No add-ons in this collection match your search.").color(MUTED));
+                    });
+                }
+                cards_grid(app, ui, &shown, CardMode::InCollection, acts)
+            });
     });
     let ctx = ui.ctx().clone();
     // Esc closes the drawer first, then the collection (not while a dialog or the lightbox is up)
@@ -3971,9 +4025,55 @@ fn collection_page(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         || app.confirm.is_some()
         || ctx.data_mut(|d| d.get_temp::<(Arc<Vec<String>>, usize)>(egui::Id::unique(LIGHTBOX)).is_some());
     if !dialog_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
-        acts.push(if drawer.is_some() { Act::Drawer(None) } else { Act::CloseCollection });
+        acts.push(if drawer.is_some() {
+            Act::Drawer(None)
+        } else if !cv.query.is_empty() {
+            Act::CollectionQuery(String::new())
+        } else {
+            Act::CloseCollection
+        });
     }
     collection_drawer(app, &ctx, main.response.rect, drawer, acts);
+}
+
+/// Collection items matching `query`, best first; collection order when empty or tied.
+fn collection_filter(app: &App, items: &[u64], query: &str) -> Vec<u64> {
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    if terms.is_empty() {
+        return items.to_vec();
+    }
+    let mut hits: Vec<(i64, u64)> = MATCHER.with(|m| {
+        items
+            .iter()
+            .filter_map(|&id| {
+                let title = app.title_of(id);
+                let d = app.cache.details.get(&id);
+                let tags = d.map(|d| d.tags.join(" ")).unwrap_or_default();
+                let creators = app.cache.pages.get(&id).map(|p| p.creators.join(" ")).unwrap_or_default();
+                let author = app.lib.by_id(id).next().map(|a| a.info.author.clone()).unwrap_or_default();
+                let sid = id.to_string();
+                let mut total = 0;
+                for t in &terms {
+                    let mut best = m.fuzzy_match(&title, t).map(|s| s * 2).unwrap_or(-1);
+                    for hay in [&creators, &author, &tags] {
+                        if let Some(s) = m.fuzzy_match(hay, t) {
+                            best = best.max(s);
+                        }
+                    }
+                    if sid.contains(t) {
+                        best = best.max(60);
+                    }
+                    if best < 0 {
+                        return None;
+                    }
+                    total += best;
+                }
+                Some((total, id))
+            })
+            .collect()
+    });
+    hits.sort_by(|a, b| b.0.cmp(&a.0)); // stable: ties keep collection order
+    hits.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The collection's own details: image, title, author, stats, description.

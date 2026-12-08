@@ -51,7 +51,7 @@ It's a native Rust + egui app: one small executable, starts instantly, scans hun
 - Full file list as a collapsible folder tree.
 
 ### Collection page
-Open a collection from the preview, the Workshop grid or **View collection**, in either Library or Workshop. The side panel shows its image, author, stats, **Install missing** and the full description. The main panel lists its add-ons under a banner saying how many are already in your library; click one to read it in a side drawer without leaving the collection. Esc closes the drawer, then the page.
+Open a collection from the preview, the Workshop grid or **View collection**, in either Library or Workshop. The side panel shows its image, author, stats, **Install missing** and the full description. The main panel lists its add-ons under a banner saying how many are already in your library; click one to read it in a side drawer without leaving the collection. A **fuzzy search** box (Ctrl+F) filters them by title, author, tag or id, best matches first. Esc closes the drawer, then clears the search, then closes the page.
 
 ### Workshop browser
 - Search, sort (popular this week/month/…, recent, updated, top rated, most subscribed), tag filter, collections and paging.

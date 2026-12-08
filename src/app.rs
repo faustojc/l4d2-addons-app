@@ -54,6 +54,8 @@ pub struct CollectionView {
     pub items: Option<Result<Vec<u64>, String>>,
     /// Item shown in the side drawer.
     pub drawer: Option<u64>,
+    /// Fuzzy filter over the collection's add-ons.
+    pub query: String,
 }
 
 /// "Install" asked for an item that requires others: the user picks which ones come along.
@@ -1198,7 +1200,7 @@ impl App {
     // ------------------------------------------------------------ collections
 
     pub fn open_collection(&mut self, id: u64) {
-        self.collection = Some(CollectionView { id, items: None, drawer: None });
+        self.collection = Some(CollectionView { id, items: None, drawer: None, query: String::new() });
         self.request_details([id], DETAILS_TTL);
         self.request_page(id, true);
         self.spawn(move |a| {
