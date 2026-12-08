@@ -4,7 +4,7 @@
 ; Output: dist\L4D2-Addons-Manager-<version>-windows-x64-setup.exe
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #define AppName "L4D2 Addons Manager"
 #define AppExe "l4d2-addons-manager.exe"

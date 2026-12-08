@@ -3,7 +3,7 @@
 #   rustup target add aarch64-apple-darwin x86_64-apple-darwin
 #   sh packaging/macos/bundle.sh 0.1.0
 set -eu
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.3.0}"
 NAME="L4D2 Addons Manager"
 BIN=l4d2-addons-manager
 
