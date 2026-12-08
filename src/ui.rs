@@ -47,6 +47,28 @@ pub enum Act {
     DriftKeep(Vec<String>),
     /// Ask Steam again for an item whose details didn't load.
     RetryDetails(u64),
+    OpenCollection(u64),
+    CloseCollection,
+    /// Show an item in the collection page's side drawer (None closes it).
+    Drawer(Option<u64>),
+    /// Install dialog: tick / untick a required item.
+    InstallAskToggle(u64),
+    /// Install dialog answer: the item and the required items to bring along.
+    InstallChosen(u64, Vec<u64>),
+    InstallAskCancel,
+    /// Install each of these (with their own requirements).
+    InstallMany(Vec<u64>),
+}
+
+/// What clicking a Workshop card does.
+#[derive(Clone, Copy, PartialEq)]
+enum CardMode {
+    /// Workshop browse: focus it in the preview.
+    Workshop,
+    /// Browsing collections: open the collection page.
+    Collection,
+    /// Inside a collection page: open it in the drawer.
+    InCollection,
 }
 
 thread_local! {
@@ -408,6 +430,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
 
     lightbox_ui(&ctx);
     drift_modal(app, &ctx, &mut acts);
+    install_modal(app, &ctx, &mut acts);
     confirm_modal(app, &ctx);
     toasts(app, &ctx);
     apply(app, acts);
@@ -454,7 +477,28 @@ fn apply(app: &mut App, acts: Vec<Act>) {
                 }
                 app.focus = Some(Focus::Local(key));
             }
-            Act::Install(id) => app.install(id, false),
+            Act::Install(id) => app.ask_install(id),
+            Act::InstallMany(ids) => {
+                for id in ids {
+                    app.install(id, false);
+                }
+            }
+            Act::InstallChosen(id, deps) => app.install_chosen(id, deps),
+            Act::InstallAskToggle(r) => {
+                if let Some(ask) = &mut app.install_ask {
+                    if !ask.skip.remove(&r) {
+                        ask.skip.insert(r);
+                    }
+                }
+            }
+            Act::InstallAskCancel => app.install_ask = None,
+            Act::OpenCollection(id) => app.open_collection(id),
+            Act::CloseCollection => app.collection = None,
+            Act::Drawer(d) => {
+                if let Some(c) = &mut app.collection {
+                    c.drawer = d;
+                }
+            }
             Act::Update(id) => app.install(id, true),
             Act::InstallCollection(id) => app.install_collection(id),
             Act::AskDelete(keys) => app.confirm = Some(Confirm::Delete(keys)),
@@ -993,6 +1037,9 @@ fn confirm_modal(app: &mut App, ctx: &egui::Context) {
 // ---------------------------------------------------------------- library tab
 
 fn library_tab(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    if app.collection.is_some() {
+        return collection_page(app, ui, acts);
+    }
     egui::Panel::left("filters")
         .resizable(true)
         .default_size(224.0)
@@ -2065,13 +2112,7 @@ fn preview(
             _ => id.map(|id| format!("Workshop item {id}")).unwrap_or_default(),
         };
         ui.add(egui::Label::new(RichText::new(title).font(th::display(24.0)).color(TEXT_STRONG)).wrap());
-        let creators = page.map(|p| p.creators.join(", ")).filter(|s| !s.is_empty()).or_else(|| a.map(|a| a.info.author.clone()).filter(|s| !s.is_empty()));
-        if let Some(c) = creators {
-            ui.horizontal(|ui| {
-                ui.label(caps("By", 10.5, DIM));
-                ui.label(RichText::new(c).color(ACCENT));
-            });
-        }
+        author_ui(ui, page, d, a.map(|a| a.info.author.as_str()));
         if id.is_some() && d.is_none() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -2136,6 +2177,9 @@ fn preview(
                             let label = if missing > 0 && app.cfg.install_dependencies { format!("Install  +{missing} required") } else { "Install".into() };
                             if ui.add(th::Button::new(&label, Kind::Green).big()).clicked() {
                                 acts.push(Act::Install(id));
+                            }
+                            if d.is_some_and(|d| d.file_url.is_empty() && d.ok) && ui.add(th::Button::new("View collection", Kind::Dark).big()).clicked() {
+                                acts.push(Act::OpenCollection(id));
                             }
                             if d.is_some_and(|d| d.file_url.is_empty() && d.ok) && ui.add(th::Button::new("Install as collection", Kind::Blue).big()).clicked() {
                                 acts.push(Act::InstallCollection(id));
@@ -2276,6 +2320,9 @@ fn preview_sections(
     page: Option<&steam::PageInfo>,
     acts: &mut Vec<Act>,
 ) {
+    if let Some(p) = page {
+        parent_collections_ui(ui, p, acts);
+    }
     // requirements
     if let Some(id) = id {
         let req = page.map(|p| p.required.clone());
@@ -2785,6 +2832,9 @@ fn conflict_block(
 // ---------------------------------------------------------------- workshop tab
 
 fn workshop_tab(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    if app.collection.is_some() {
+        return collection_page(app, ui, acts);
+    }
     preview_panel(app, ui, acts);
     egui::CentralPanel::default()
         .frame(central_frame())
@@ -2988,32 +3038,37 @@ fn workshop_tab(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
                             ui.label(caps("No results", 16.0, MUTED));
                         });
                     }
-                    // fit as many equal columns as the width allows
-                    let gap = 12.0;
-                    let avail = ui.available_width();
-                    let cols = ((avail + gap) / (170.0 + gap)).floor().max(1.0);
-                    let card_w = ((avail - gap * (cols - 1.0)) / cols).floor();
-                    // Explicit grid: each card gets a fixed cell, so nothing inside a card can push
-                    // the row wider than the panel (horizontal_wrapped failed to wrap here).
-                    let cols = cols as usize;
-                    let row_h = card_w.round() + 84.0;
-                    ui.spacing_mut().item_spacing.y = gap;
-                    for (r, chunk) in app_ref.ws.results.chunks(cols).enumerate() {
-                        let (row, _) = ui.allocate_exact_size(egui::vec2(avail, row_h), Sense::hover());
-                        for (c, &id) in chunk.iter().enumerate() {
-                            let cell = egui::Rect::from_min_size(
-                                egui::pos2(row.left() + c as f32 * (card_w + gap), row.top()),
-                                egui::vec2(card_w, row_h),
-                            );
-                            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(cell).id_salt(id));
-                            ws_card(app_ref, &mut cui, id, r * cols + c, card_w, acts);
-                        }
-                    }
+                    let mode = if app_ref.ws.query.collections { CardMode::Collection } else { CardMode::Workshop };
+                    cards_grid(app_ref, ui, &app_ref.ws.results, mode, acts);
                 });
         });
 }
 
-fn ws_card(app: &App, ui: &mut egui::Ui, id: u64, n: usize, card_w: f32, acts: &mut Vec<Act>) {
+/// Equal-width card columns, as many as fit.
+fn cards_grid(app: &App, ui: &mut egui::Ui, ids: &[u64], mode: CardMode, acts: &mut Vec<Act>) {
+    let gap = 12.0;
+    let avail = ui.available_width();
+    let cols = ((avail + gap) / (170.0 + gap)).floor().max(1.0);
+    let card_w = ((avail - gap * (cols - 1.0)) / cols).floor();
+    // Explicit grid: each card gets a fixed cell, so nothing inside a card can push
+    // the row wider than the panel (horizontal_wrapped failed to wrap here).
+    let cols = cols as usize;
+    let row_h = card_w.round() + 84.0;
+    ui.spacing_mut().item_spacing.y = gap;
+    for (r, chunk) in ids.chunks(cols).enumerate() {
+        let (row, _) = ui.allocate_exact_size(egui::vec2(avail, row_h), Sense::hover());
+        for (c, &id) in chunk.iter().enumerate() {
+            let cell = egui::Rect::from_min_size(
+                egui::pos2(row.left() + c as f32 * (card_w + gap), row.top()),
+                egui::vec2(card_w, row_h),
+            );
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(cell).id_salt(id));
+            ws_card(app, &mut cui, id, r * cols + c, card_w, mode, acts);
+        }
+    }
+}
+
+fn ws_card(app: &App, ui: &mut egui::Ui, id: u64, n: usize, card_w: f32, mode: CardMode, acts: &mut Vec<Act>) {
     let d = app.cache.details.get(&id);
     let installed: Option<&Addon> = app.lib.by_id(id).next();
     let focused = app.focus == Some(Focus::Workshop(id))
@@ -3164,7 +3219,7 @@ fn ws_card(app: &App, ui: &mut egui::Ui, id: u64, n: usize, card_w: f32, acts: &
                                         },
                                     );
                                 }
-                            } else if app.ws.query.collections {
+                            } else if mode == CardMode::Collection {
                                 if ui
                                     .add(th::Button::new("Install all", Kind::Green))
                                     .on_hover_text("Install every item in this collection")
@@ -3182,9 +3237,13 @@ fn ws_card(app: &App, ui: &mut egui::Ui, id: u64, n: usize, card_w: f32, acts: &
         );
     });
     if resp.clicked() {
-        acts.push(Act::Focus(Focus::Workshop(id)));
+        acts.push(match mode {
+            CardMode::Workshop => Act::Focus(Focus::Workshop(id)),
+            CardMode::Collection => Act::OpenCollection(id),
+            CardMode::InCollection => Act::Drawer(Some(id)),
+        });
     }
-    if resp.double_clicked() && installed.is_none() && !app.ws.query.collections {
+    if resp.double_clicked() && installed.is_none() && mode != CardMode::Collection {
         acts.push(Act::Install(id));
     }
     resp.context_menu(|ui| {
@@ -3741,4 +3800,414 @@ fn settings_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui
             ui.set_width(ui.available_width());
             body(ui);
         });
+}
+
+// ---------------------------------------------------------------- authors & collections
+
+/// "By <name>" with each creator linking to their Steam profile.
+fn author_ui(ui: &mut egui::Ui, page: Option<&steam::PageInfo>, d: Option<&Details>, fallback: Option<&str>) {
+    let mut links: Vec<(String, String)> = page.map(|p| p.creator_links.clone()).unwrap_or_default();
+    if links.is_empty() {
+        let name = page
+            .and_then(|p| p.creators.first().cloned())
+            .or_else(|| fallback.map(str::to_string))
+            .filter(|s| !s.is_empty());
+        match (d.filter(|d| !d.creator.is_empty()), name) {
+            (Some(d), n) => links.push((n.unwrap_or_else(|| "Steam profile".into()), steam::profile_url(&d.creator))),
+            (None, Some(n)) => links.push((n, String::new())),
+            (None, None) => {}
+        }
+    }
+    if links.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(caps("By", 10.5, DIM));
+        for (i, (name, url)) in links.iter().enumerate() {
+            if i > 0 {
+                ui.label(RichText::new(",").color(DIM));
+            }
+            if url.is_empty() {
+                ui.label(RichText::new(name).color(ACCENT));
+            } else {
+                ui.hyperlink_to(RichText::new(name).color(ACCENT), url)
+                    .on_hover_text(format!("Steam profile: {url}"));
+            }
+        }
+    });
+}
+
+/// "In 1 collection by X" rows, like the Workshop page. Clicking opens the collection page.
+fn parent_collections_ui(ui: &mut egui::Ui, p: &steam::PageInfo, acts: &mut Vec<Act>) {
+    if p.collections.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    let title = if p.collections_title.is_empty() { "In collections" } else { p.collections_title.as_str() };
+    ui.label(RichText::new(title.to_uppercase()).size(10.5).color(DIM));
+    ui.add_space(2.0);
+    for c in &p.collections {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
+        let hot = resp.hovered();
+        let painter = ui.painter();
+        painter.rect_filled(rect, 2.0, if hot { th::SURFACE_HI } else { Color32::from_rgb(0x22, 0x3a, 0x52) });
+        let y = rect.center().y;
+        // right side first: stars, then the item count; the title gets what's left
+        let mut x = rect.right() - 10.0;
+        for s in (0..5u8).rev() {
+            let col = if s < c.stars { Color32::from_rgb(0x8b, 0xc5, 0x3f) } else { th::SURFACE_HI };
+            let r = painter.text(egui::pos2(x, y), egui::Align2::RIGHT_CENTER, "★", FontId::proportional(14.0), col);
+            x = r.left() - 1.0;
+        }
+        let r = painter.text(egui::pos2(x - 12.0, y), egui::Align2::RIGHT_CENTER, &c.items, FontId::proportional(12.5), MUTED);
+        let title_clip = egui::Rect::from_min_max(rect.min, egui::pos2(r.left() - 10.0, rect.bottom()));
+        painter.with_clip_rect(title_clip).text(
+            egui::pos2(rect.left() + 10.0, y),
+            egui::Align2::LEFT_CENTER,
+            &c.title,
+            th::bold(13.5),
+            TEXT_STRONG,
+        );
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("View collection").clicked() {
+            acts.push(Act::OpenCollection(c.id));
+        }
+        ui.add_space(2.0);
+    }
+}
+
+/// A collection opened as a page: its info in the side panel, its add-ons in the main area,
+/// and a drawer that shows one add-on without leaving the collection.
+fn collection_page(app: &mut App, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
+    let Some(cv) = &app.collection else { return };
+    let (cid, drawer) = (cv.id, cv.drawer);
+    if let Some(d) = drawer {
+        app.request_page(d, true);
+        app.request_details([d], DETAILS_TTL);
+    }
+    egui::Panel::right("preview")
+        .resizable(true)
+        .default_size(440.0)
+        .min_size(320.0)
+        .max_size((ui.available_width() - 380.0).max(320.0))
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(th::PANEL))
+        .show(ui, |ui| {
+            let app: &App = app;
+            egui::ScrollArea::vertical()
+                .id_salt("coll_info")
+                .auto_shrink([false; 2])
+                .show(ui, |ui| collection_info(app, ui, cid, acts));
+        });
+
+    let app: &App = app;
+    let Some(cv) = &app.collection else { return };
+    let items: &[u64] = match &cv.items {
+        Some(Ok(v)) => v,
+        _ => &[],
+    };
+    let installed = items.iter().filter(|i| app.lib.by_id(**i).next().is_some()).count();
+    let missing: Vec<u64> = items.iter().copied().filter(|i| app.lib.by_id(*i).next().is_none()).collect();
+    let main = egui::CentralPanel::default().frame(central_frame()).show(ui, |ui| {
+        paint_backdrop(ui);
+        ui.horizontal(|ui| {
+            if ui
+                .add(th::Button::new("◀  Back", Kind::Dark))
+                .on_hover_text("Close the collection (Esc)")
+                .clicked()
+            {
+                acts.push(Act::CloseCollection);
+            }
+            ui.add_space(6.0);
+            badge(ui, "COLLECTION", PURPLE, "");
+            ui.add(egui::Label::new(caps(&app.title_of(cid), 15.0, TEXT_STRONG)).truncate());
+        });
+        ui.add_space(6.0);
+        // says plainly that this grid is a collection's content, not search results
+        egui::Frame::new()
+            .fill(PURPLE.gamma_multiply(0.12))
+            .stroke(egui::Stroke::new(1.0, PURPLE.gamma_multiply(0.5)))
+            .corner_radius(3)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("📚").color(PURPLE));
+                    match &cv.items {
+                        None => {
+                            ui.spinner();
+                            ui.label(RichText::new("Loading the collection's add-ons…").color(TEXT));
+                        }
+                        Some(Err(e)) => {
+                            ui.label(RichText::new(format!("Couldn't load this collection: {e}")).color(RED));
+                        }
+                        Some(Ok(v)) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Add-ons in this collection: {}  ·  {installed} in your library. Click one to view it here.",
+                                    v.len()
+                                ))
+                                .color(TEXT),
+                            );
+                            if !missing.is_empty()
+                                && ui
+                                    .add(th::Button::new(&format!("Install missing  {}", missing.len()), Kind::Green))
+                                    .clicked()
+                            {
+                                acts.push(Act::InstallMany(missing.clone()));
+                            }
+                        }
+                    }
+                });
+            });
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("coll_grid", cid))
+            .auto_shrink([false; 2])
+            .show(ui, |ui| cards_grid(app, ui, items, CardMode::InCollection, acts));
+    });
+    let ctx = ui.ctx().clone();
+    // Esc closes the drawer first, then the collection (not while a dialog or the lightbox is up)
+    let dialog_open = app.install_ask.is_some()
+        || app.confirm.is_some()
+        || ctx.data_mut(|d| d.get_temp::<(Arc<Vec<String>>, usize)>(egui::Id::unique(LIGHTBOX)).is_some());
+    if !dialog_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        acts.push(if drawer.is_some() { Act::Drawer(None) } else { Act::CloseCollection });
+    }
+    collection_drawer(app, &ctx, main.response.rect, drawer, acts);
+}
+
+/// The collection's own details: image, title, author, stats, description.
+fn collection_info(app: &App, ui: &mut egui::Ui, cid: u64, acts: &mut Vec<Act>) {
+    let d = app.cache.details.get(&cid);
+    let page = app.cache.pages.get(&cid);
+    let w = ui.available_width();
+    let hero_h = (w * 0.56).min(300.0);
+    let (hero, hero_resp) = ui.allocate_exact_size(egui::vec2(w, hero_h), Sense::click());
+    th::vgradient(ui.painter(), hero, Color32::from_rgb(0x23, 0x3c, 0x55), th::PANEL);
+    if let Some(d) = d.filter(|d| !d.preview_url.is_empty()) {
+        let img = egui::Image::new(format!("{}?imw={}&ima=fit", d.preview_url, (w as u32).clamp(200, 900)))
+            .max_width(w)
+            .max_height(hero_h)
+            .show_loading_spinner(true);
+        let size = img.load_and_calc_size(ui, egui::vec2(w, hero_h)).unwrap_or(egui::vec2(w, hero_h));
+        img.paint_at(ui, egui::Rect::from_center_size(hero.center(), size));
+        if hero_resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+            open_lightbox(ui.ctx(), std::slice::from_ref(&d.preview_url), 0);
+        }
+    }
+    let fade = egui::Rect::from_min_max(egui::pos2(hero.left(), hero.bottom() - hero_h * 0.35), hero.max);
+    th::vgradient(ui.painter(), fade, Color32::TRANSPARENT, th::PANEL);
+
+    let items = app.collection.as_ref().and_then(|c| c.items.as_ref()).and_then(|r| r.as_ref().ok());
+    egui::Frame::new()
+        .inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 16 })
+        .show(ui, |ui| {
+            ui.add_space(-26.0);
+            badge(ui, "COLLECTION", PURPLE, "");
+            ui.add(egui::Label::new(RichText::new(app.title_of(cid)).font(th::display(24.0)).color(TEXT_STRONG)).wrap());
+            author_ui(ui, page, d, None);
+            if d.is_none() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Loading collection details…").color(MUTED));
+                });
+            }
+            ui.add_space(6.0);
+            if let Some(d) = d {
+                egui::Grid::new("coll_stats").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                    let mut row = |k: &str, v: String| {
+                        ui.label(caps(k, 10.5, DIM));
+                        ui.label(RichText::new(v).color(TEXT));
+                        ui.end_row();
+                    };
+                    if let Some(v) = items {
+                        row("Items", v.len().to_string());
+                    }
+                    row("Subscribers", count(d.subscriptions));
+                    row("Favorited", count(d.favorited));
+                    row("Created", date(d.time_created));
+                    row("Updated", date(d.time_updated));
+                });
+            }
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                let missing: Vec<u64> = items
+                    .map(|v| v.iter().copied().filter(|i| app.lib.by_id(*i).next().is_none()).collect())
+                    .unwrap_or_default();
+                if !missing.is_empty()
+                    && ui
+                        .add(th::Button::new(&format!("Install missing  {}", missing.len()), Kind::Green).big())
+                        .on_hover_text("Install every add-on of this collection you don't have yet")
+                        .clicked()
+                {
+                    acts.push(Act::InstallMany(missing));
+                }
+                if ui.add(th::Button::new("Workshop page ↗", Kind::Dark)).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(steam::item_url(cid)));
+                }
+            });
+            fold(ui, "coll_desc", "About this collection", TEXT, true, |ui| {
+                if let Some(d) = d.filter(|d| !d.description.is_empty()) {
+                    let blocks = {
+                        let mut cache = app.parsed.borrow_mut();
+                        cache.entry(d.id).or_insert_with(|| Arc::new(bbcode::parse(&d.description))).clone()
+                    };
+                    bbcode::show(ui, &blocks);
+                } else {
+                    ui.label(RichText::new("No description.").color(DIM));
+                }
+            });
+        });
+}
+
+/// Drawer sliding in from the right over 80% of the collection's main area, with a backdrop.
+fn collection_drawer(app: &App, ctx: &egui::Context, area: egui::Rect, open: Option<u64>, acts: &mut Vec<Act>) {
+    // keep showing the last item while it slides out
+    let last_id = egui::Id::unique("coll_drawer_last");
+    if let Some(id) = open {
+        ctx.data_mut(|d| d.insert_temp(last_id, id));
+    }
+    let t = ctx.animate_bool_with_time(egui::Id::unique("coll_drawer"), open.is_some(), 0.22);
+    let Some(id) = open.or_else(|| ctx.data_mut(|d| d.get_temp::<u64>(last_id))) else {
+        return;
+    };
+    if t <= 0.0 {
+        return;
+    }
+    let ease = 1.0 - (1.0 - t).powi(3);
+    egui::Area::new(egui::Id::unique("coll_drawer_area"))
+        .order(egui::Order::Middle)
+        .fixed_pos(area.min)
+        .constrain(false)
+        .show(ctx, |ui| {
+            let (rect, backdrop) = ui.allocate_exact_size(area.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha((150.0 * ease) as u8));
+            if backdrop.clicked() && open.is_some() {
+                acts.push(Act::Drawer(None));
+            }
+            let w = (rect.width() * 0.8).round();
+            let dr = egui::Rect::from_min_size(egui::pos2(rect.right() - w * ease, rect.top()), egui::vec2(w, rect.height()));
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(dr.translate(egui::vec2(-8.0, 0.0)), 0.0, Color32::from_black_alpha((70.0 * ease) as u8));
+            painter.rect_filled(dr, 0.0, th::PANEL);
+            let mut dui = ui.new_child(egui::UiBuilder::new().max_rect(dr).id_salt("coll_drawer_ui"));
+            dui.set_clip_rect(dr.intersect(rect));
+            // clicks on the drawer must not fall through to the backdrop
+            let _ = dui.interact(dr, egui::Id::unique("coll_drawer_body"), Sense::click());
+            dui.add_space(6.0);
+            dui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(caps("Collection item", 10.5, PURPLE));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    if ui.add(th::Button::new("✕", Kind::Dark)).on_hover_text("Close (Esc)").clicked() {
+                        acts.push(Act::Drawer(None));
+                    }
+                });
+            });
+            egui::ScrollArea::vertical()
+                .id_salt(("coll_drawer_scroll", id))
+                .auto_shrink([false; 2])
+                .show(&mut dui, |ui| {
+                    let local = app.lib.addons.iter().position(|a| a.id == Some(id));
+                    if let Some((k, n)) = preview(app, ui, local, Some(id), acts) {
+                        acts.push(Act::SetNote(k, n));
+                    }
+                });
+        });
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+}
+
+// ---------------------------------------------------------------- install with a choice of requirements
+
+/// Lists the required items an install would bring along, so the user can pick.
+fn install_modal(app: &App, ctx: &egui::Context, acts: &mut Vec<Act>) {
+    let Some(ask) = &app.install_ask else { return };
+    let id = ask.id;
+    let req = app.requires(id);
+    let missing = app.missing_deps(id);
+    if req.is_some() && missing.is_empty() {
+        // nothing to choose after all
+        acts.push(Act::InstallChosen(id, vec![]));
+        return;
+    }
+    let r = egui::Modal::new(egui::Id::unique("install_ask")).show(ctx, |ui| {
+        ui.set_width(480.0);
+        ui.add(egui::Label::new(caps(&format!("Install {}", app.title_of(id)), 17.0, TEXT_STRONG)).wrap());
+        ui.add_space(4.0);
+        if req.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Checking which add-ons it requires…").color(MUTED));
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(th::Button::new("Install now", Kind::Green))
+                    .on_hover_text("Don't wait: required items are added automatically once known")
+                    .clicked()
+                {
+                    acts.push(Act::InstallAskCancel);
+                    acts.push(Act::InstallMany(vec![id]));
+                }
+                if ui.add(th::Button::new("Cancel", Kind::Dark)).clicked() {
+                    acts.push(Act::InstallAskCancel);
+                }
+            });
+            return;
+        }
+        let titles: std::collections::HashMap<u64, String> = req.into_iter().flatten().map(|(r, t)| (*r, t.clone())).collect();
+        ui.label(
+            RichText::new(format!(
+                "It requires {} add-on(s) you don't have. Choose which ones to install with it.",
+                missing.len()
+            ))
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.small_button("Select all").clicked() {
+                acts.extend(missing.iter().filter(|r| ask.skip.contains(r)).map(|r| Act::InstallAskToggle(*r)));
+            }
+            if ui.small_button("Select none").clicked() {
+                acts.extend(missing.iter().filter(|r| !ask.skip.contains(r)).map(|r| Act::InstallAskToggle(*r)));
+            }
+        });
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            for r in &missing {
+                let name = titles
+                    .get(r)
+                    .filter(|t| !t.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| app.title_of(*r));
+                let mut on = !ask.skip.contains(r);
+                if ui.checkbox(&mut on, RichText::new(name).color(TEXT)).changed() {
+                    acts.push(Act::InstallAskToggle(*r));
+                }
+            }
+        });
+        ui.add_space(12.0);
+        let chosen: Vec<u64> = missing.iter().copied().filter(|r| !ask.skip.contains(r)).collect();
+        ui.horizontal(|ui| {
+            let label = if chosen.is_empty() { "Install".to_string() } else { format!("Install  +{} required", chosen.len()) };
+            if ui.add(th::Button::new(&label, Kind::Green)).clicked() {
+                acts.push(Act::InstallChosen(id, chosen.clone()));
+            }
+            if ui
+                .add(th::Button::new("Only this add-on", Kind::Dark))
+                .on_hover_text("Skip every required item")
+                .clicked()
+            {
+                acts.push(Act::InstallChosen(id, vec![]));
+            }
+            if ui.add(th::Button::new("Cancel", Kind::Dark)).clicked() {
+                acts.push(Act::InstallAskCancel);
+            }
+        });
+    });
+    if r.should_close() {
+        acts.push(Act::InstallAskCancel);
+    }
 }

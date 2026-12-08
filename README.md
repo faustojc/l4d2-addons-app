@@ -43,15 +43,19 @@ It's a native Rust + egui app: one small executable, starts instantly, scans hun
 ### Preview panel
 - The **Workshop description** (Steam BBCode rendered: headings, lists, images, links, quotes, tables, spoilers), not the bare `addoninfo.txt`.
 - The author's **screenshot gallery**, as on the Workshop page: click a thumbnail (or the main image) to view it enlarged, ◀ ▶ / arrow keys to page, Esc to close.
-- Size, dates, subscribers, favorites, views, tags and creators.
+- Size, dates, subscribers, favorites, views and tags. Author and creator names link to their **Steam profiles**.
+- **In N collections by …:** the collections the author put the item in, as on the Workshop page (title, item count, rating). Click one to open it.
 - **Requires:** required Workshop items with their installed/enabled state and one-click Install / Enable.
 - **Required by:** installed add-ons that depend on this one. **Used by…** lists every Workshop item that requires it.
 - **Conflicts:** other add-ons shipping the same files, grouped by type, with overrides of stock game files marked.
 - Full file list as a collapsible folder tree.
 
+### Collection page
+Open a collection from the preview, the Workshop grid or **View collection**, in either Library or Workshop. The side panel shows its image, author, stats, **Install missing** and the full description. The main panel lists its add-ons under a banner saying how many are already in your library; click one to read it in a side drawer without leaving the collection. Esc closes the drawer, then the page.
+
 ### Workshop browser
 - Search, sort (popular this week/month/…, recent, updated, top rated, most subscribed), tag filter, collections and paging.
-- Installs **straight into `addons/`** (or `addons/workshop/`, your choice). Required items install automatically.
+- Installs **straight into `addons/`** (or `addons/workshop/`, your choice). When an item requires others you're missing, a dialog lets you pick which to install with it, or install it alone.
 - Parallel downloads with progress, speed, cancel and retry.
 - Paste a Workshop link, id or collection link to install it.
 

@@ -371,7 +371,36 @@ pub struct PageInfo {
     /// None = cached before galleries were read, so the page is fetched again.
     #[serde(default)]
     pub previews: Option<Vec<String>>,
+    /// "In 1 collection by Waltz", as the Workshop page words it.
+    #[serde(default)]
+    pub collections_title: String,
+    /// Collections that include this item (the author's, as shown on the Workshop page).
+    #[serde(default)]
+    pub collections: Vec<CollectionRef>,
+    /// Creators with their Steam profile URL: (name, url).
+    #[serde(default)]
+    pub creator_links: Vec<(String, String)>,
+    /// Which parser produced this page; older ones are fetched again when the item is focused.
+    #[serde(default)]
+    pub v: u32,
     pub fetched: u64,
+}
+
+/// Bump when parse_item_page learns something new, so focused items get re-read.
+pub const PAGE_FORMAT: u32 = 2;
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct CollectionRef {
+    pub id: u64,
+    pub title: String,
+    /// e.g. "174 items"
+    pub items: String,
+    /// 0-5, from the rating image (0 = not yet rated)
+    pub stars: u8,
+}
+
+pub fn profile_url(steamid: &str) -> String {
+    format!("https://steamcommunity.com/profiles/{steamid}")
 }
 
 pub fn unescape_html(s: &str) -> String {
@@ -405,8 +434,50 @@ fn strip_tags(s: &str) -> String {
 pub fn parse_item_page(html: &str) -> PageInfo {
     let mut info = PageInfo {
         fetched: now(),
+        v: PAGE_FORMAT,
         ..Default::default()
     };
+    // "In N collection(s) by X" block
+    if let Some((_, t)) = html.split_once("class=\"parentCollectionsTitle\">") {
+        info.collections_title = t.find("</div>").map(|e| strip_tags(&t[..e])).unwrap_or_default();
+    }
+    for part in html.split("class=\"parentCollection\"").skip(1) {
+        let id = part
+            .split_once("filedetails/?id=")
+            .map(|(_, t)| t.chars().take_while(char::is_ascii_digit).collect::<String>())
+            .and_then(|n| n.parse::<u64>().ok());
+        let field = |cls: &str| {
+            part.split_once(&format!("class=\"{cls}\">"))
+                .and_then(|(_, t)| t.find("</div>").map(|e| strip_tags(&t[..e])))
+                .unwrap_or_default()
+        };
+        // rating image: .../sharedfiles/5-star.png, not-yet.png when unrated
+        let stars = part
+            .split_once("sharedfiles/")
+            .and_then(|(_, t)| t.split('-').next())
+            .and_then(|n| n.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(5);
+        if let Some(id) = id.filter(|id| !info.collections.iter().any(|c| c.id == *id)) {
+            info.collections.push(CollectionRef {
+                id,
+                title: field("parentCollectionTitle"),
+                items: field("parentCollectionNumChildren"),
+                stars,
+            });
+        }
+    }
+    // creators' profile links (one friendBlock per creator)
+    for part in html.split("class=\"friendBlockLinkOverlay\" href=\"").skip(1) {
+        let url = part.split('"').next().unwrap_or("").to_string();
+        let name = part
+            .split_once("class=\"friendBlockContent\">")
+            .and_then(|(_, t)| t.find("<br").map(|e| strip_tags(&t[..e])))
+            .unwrap_or_default();
+        if url.starts_with("https://steamcommunity.com/") && !name.is_empty() && !info.creator_links.iter().any(|(_, u)| *u == url) {
+            info.creator_links.push((name, url));
+        }
+    }
     if let Some(start) = html.find("id=\"RequiredItems\"") {
         let rest = &html[start..];
         let end = rest
@@ -585,6 +656,23 @@ pub fn parse_id(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn page_collections_and_creators() {
+        let html = r#"<div class="detailBox"> <div class="parentCollectionsTitle">In 1 collection by Waltz</div> <div class="parentCollections">
+            <div role="button" class="parentCollection" onClick="top.location.href='https://steamcommunity.com/workshop/filedetails/?id=3517393744'">
+            <div class="parentCollectionTitle">Nightmare: Redux</div> <div class="parentCollectionRating"><img class="fileRating" src="https://community.fastly.steamstatic.com/public/images/sharedfiles/5-star.png?v=2"></div>
+            <div class="parentCollectionNumChildren">174 items</div> </div> </div> </div>
+            <div class="friendBlock persona offline" data-miniprofile="1"> <a class="friendBlockLinkOverlay" href="https://steamcommunity.com/id/cowcouch"></a>
+            <div class="friendBlockContent"> Waltz<br> <span class="friendSmallText"> Offline </span> </div> </div>"#;
+        let p = parse_item_page(html);
+        assert_eq!(p.collections_title, "In 1 collection by Waltz");
+        assert_eq!(
+            p.collections,
+            [CollectionRef { id: 3517393744, title: "Nightmare: Redux".into(), items: "174 items".into(), stars: 5 }]
+        );
+        assert_eq!(p.creator_links, [("Waltz".to_string(), "https://steamcommunity.com/id/cowcouch".to_string())]);
+        assert_eq!(p.v, PAGE_FORMAT);
+    }
     #[test]
     fn page_gallery_screenshots() {
         let html = r#"<div class="highlight_strip_item highlight_strip_movie" id="thumb_movie_1"><img src="https://x/movie.jpg"></div>

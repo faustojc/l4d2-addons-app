@@ -27,6 +27,7 @@ pub enum Msg {
     ChildrenFailed(Vec<u64>, String),
     Browse(BrowseQuery, Result<Vec<u64>, String>),
     InstallCollection(u64, Result<Vec<u64>, String>),
+    CollectionItems(u64, Result<Vec<u64>, String>),
     DownloadDone(u64, Result<PathBuf, String>),
     GameRunning(bool),
 }
@@ -44,6 +45,22 @@ pub enum Tab {
 pub enum Focus {
     Local(String),
     Workshop(u64),
+}
+
+/// A Workshop collection opened as its own page (Library or Workshop tab).
+pub struct CollectionView {
+    pub id: u64,
+    /// The collection's items, once Steam answered.
+    pub items: Option<Result<Vec<u64>, String>>,
+    /// Item shown in the side drawer.
+    pub drawer: Option<u64>,
+}
+
+/// "Install" asked for an item that requires others: the user picks which ones come along.
+pub struct InstallAsk {
+    pub id: u64,
+    /// Required items the user unticked.
+    pub skip: HashSet<u64>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -161,6 +178,10 @@ pub struct App {
     pub pending_write: bool,
     /// Add-ons whose addonlist.txt state differs from what this app last saved: (key, state in file).
     pub drift: Vec<(String, bool)>,
+    pub collection: Option<CollectionView>,
+    pub install_ask: Option<InstallAsk>,
+    /// Items whose required items the user already chose in the install dialog.
+    deps_decided: HashSet<u64>,
     backed_up: bool,
     pub toasts: Vec<Toast>,
     pub confirm: Option<Confirm>,
@@ -238,6 +259,9 @@ impl App {
             game_running: false,
             pending_write: false,
             drift: Vec::new(),
+            collection: None,
+            install_ask: None,
+            deps_decided: HashSet::new(),
             backed_up: false,
             toasts: Vec::new(),
             confirm: None,
@@ -413,17 +437,23 @@ impl App {
         }
     }
 
+    /// `priority` = the item is on screen: read its Workshop page (creators, collections),
+    /// which is rate limited. Otherwise dependency info from the Web API is enough.
     pub fn request_page(&mut self, id: u64, priority: bool) {
-        let fresh = self
-            .cache
-            .pages
-            .get(&id)
-            .is_some_and(|p| p.previews.is_some() && steam::now().saturating_sub(p.fetched) < PAGE_TTL);
+        let now = steam::now();
+        let fresh = self.cache.pages.get(&id).is_some_and(|p| {
+            now.saturating_sub(p.fetched) < PAGE_TTL
+                && if priority { p.v >= steam::PAGE_FORMAT } else { p.previews.is_some() }
+        });
         if fresh {
             return;
         }
         if !self.cfg.steam_api_key.trim().is_empty() {
-            return self.request_children(vec![id]);
+            // fast requirement list; the page read below fills in the rest
+            self.request_children(vec![id]);
+            if !priority {
+                return;
+            }
         }
         if let Ok(mut q) = self.page_queue.lock() {
             if let Some(pos) = q.iter().position(|&x| x == id) {
@@ -584,17 +614,13 @@ impl App {
                     for (id, kids, previews) in list {
                         self.pending_children.remove(&id);
                         kids_all.extend(kids.iter().copied());
-                        let creators = self
-                            .cache
-                            .pages
-                            .get(&id)
-                            .map(|p| p.creators.clone())
-                            .unwrap_or_default();
+                        // the API has no creators or parent collections: keep what a page read found
+                        let old = self.cache.pages.get(&id).cloned().unwrap_or_default();
                         let page = PageInfo {
                             required: kids.into_iter().map(|k| (k, String::new())).collect(),
-                            creators,
                             previews: Some(previews),
                             fetched: steam::now(),
+                            ..old
                         };
                         self.on_page(id, page);
                     }
@@ -617,6 +643,16 @@ impl App {
                                 self.ws.scroll_top = true;
                             }
                             Err(e) => self.ws.error = Some(e),
+                        }
+                    }
+                }
+                Msg::CollectionItems(id, r) => {
+                    if self.collection.as_ref().is_some_and(|c| c.id == id) {
+                        if let Ok(ids) = &r {
+                            self.request_details(ids.iter().copied(), DETAILS_TTL);
+                        }
+                        if let Some(c) = &mut self.collection {
+                            c.items = Some(r);
                         }
                     }
                 }
@@ -706,7 +742,7 @@ impl App {
             .any(|d| d.id == id && !matches!(d.state, DlState::Failed(_) | DlState::Cancelled));
         let req: Vec<u64> = p.required.iter().map(|r| r.0).collect();
         self.cache.pages.insert(id, p);
-        if installing && self.cfg.install_dependencies {
+        if installing && self.cfg.install_dependencies && !self.deps_decided.contains(&id) {
             for r in req {
                 if self.lib.by_id(r).next().is_none() {
                     self.install(r, false);
@@ -1159,7 +1195,46 @@ impl App {
         });
     }
 
+    // ------------------------------------------------------------ collections
+
+    pub fn open_collection(&mut self, id: u64) {
+        self.collection = Some(CollectionView { id, items: None, drawer: None });
+        self.request_details([id], DETAILS_TTL);
+        self.request_page(id, true);
+        self.spawn(move |a| {
+            Msg::CollectionItems(id, steam::collection_children(a, id).map_err(|e| e.to_string()))
+        });
+    }
+
+    // ------------------------------------------------------------ install with a choice of requirements
+
+    /// Install from a button: asks which required items to include when there are any to ask about.
+    pub fn ask_install(&mut self, id: u64) {
+        if !self.cfg.install_dependencies {
+            return self.install(id, false);
+        }
+        if self.requires(id).is_some() && self.missing_deps(id).is_empty() {
+            return self.install(id, false);
+        }
+        self.request_page(id, true);
+        self.install_ask = Some(InstallAsk { id, skip: HashSet::new() });
+    }
+
+    /// The dialog's answer: `id` plus exactly the required items in `deps`.
+    pub fn install_chosen(&mut self, id: u64, deps: Vec<u64>) {
+        self.install_ask = None;
+        self.deps_decided.insert(id);
+        self.install_inner(id, false, false);
+        for d in deps {
+            self.install(d, false);
+        }
+    }
+
     pub fn install(&mut self, id: u64, is_update: bool) {
+        self.install_inner(id, is_update, true);
+    }
+
+    fn install_inner(&mut self, id: u64, is_update: bool, with_deps: bool) {
         if self.downloads.iter().any(|d| {
             d.id == id
                 && matches!(
@@ -1180,7 +1255,7 @@ impl App {
         });
         // Fresh details so we get the current file URL.
         self.request_details([id], if is_update { 0 } else { 300 });
-        if self.cfg.install_dependencies && !is_update {
+        if with_deps && self.cfg.install_dependencies && !is_update {
             if let Some(req) = self.requires(id).map(|r| r.to_vec()) {
                 if steam::now().saturating_sub(self.cache.pages[&id].fetched) < PAGE_TTL {
                     for (r, _) in req {
